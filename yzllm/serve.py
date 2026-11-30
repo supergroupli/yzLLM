@@ -70,6 +70,8 @@ class Service:
         loop = asyncio.get_running_loop()
         while True:
             if not self.pending and not self.scheduler:
+                # The dispatch loops below bind the last job, including its prompt.
+                job = None
                 self.wake.clear()
                 await self.wake.wait()
             while self.pending:

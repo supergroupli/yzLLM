@@ -200,6 +200,7 @@ def make_app(service):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--device", default="cuda", help="PyTorch device, e.g. cpu or cuda:0")
     parser.add_argument("--served-model-name", default="yzllm")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-context", type=int, default=8704)
@@ -218,7 +219,7 @@ if __name__ == "__main__":
     parser.add_argument("--mix-step-ms", type=float, default=50)
     parser.add_argument("--mix-first-ms", type=float, default=1000)
     args = parser.parse_args()
-    engine = Engine(args.model)
+    engine = Engine(args.model, device=args.device)
     if args.rms512:
         engine.model.enable_rms512()
     service = Service(engine, args.served_model_name, args.max_context, args.max_active,

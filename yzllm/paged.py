@@ -3,7 +3,12 @@ from itertools import accumulate
 import weakref
 
 import torch
-from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
+try:
+    from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm":
+        raise
+    flash_attn_varlen_func = None
 
 from .model import KVCache
 
@@ -32,6 +37,8 @@ class PagedKV:
     def __init__(self, model, slots, max_context, *, shared_prefix_tokens=None):
         if model.device.type != "cuda" or model.lm_head.weight.dtype != torch.bfloat16:
             raise ValueError("paged attention requires CUDA and BF16 weights")
+        if flash_attn_varlen_func is None:
+            raise RuntimeError("install yzllm[paged] for the CUDA paged-attention backend")
         if shared_prefix_tokens is not None:
             from .rotary_kv import rotate_store
             self._rotate_store = rotate_store

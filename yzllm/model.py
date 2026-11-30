@@ -8,13 +8,18 @@ from safetensors import safe_open
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.nn.attention.bias import CausalBias, causal_lower_right
+
+
+MAX_MASKED_KV_BYTES = 8 * 1024**2
 
 
 class KVCache:
-    def __init__(self, layers, heads, capacity, width, device, dtype):
+    def __init__(self, layers, heads, capacity, width, device, dtype, *, storage=None):
         self.capacity = capacity
         self.length = 0
-        self.data = torch.empty((layers, 2, 1, heads, capacity, width), device=device, dtype=dtype)
+        self.data = (storage if storage is not None else
+                     torch.empty((layers, 2, 1, heads, capacity, width), device=device, dtype=dtype))
 
 
 @dataclass
@@ -24,16 +29,23 @@ class Span:
     mask: torch.Tensor | None
 
 
+def eager_rms_norm(x, weight, eps):
+    wide = x.float()
+    normalized = wide * (wide.square().mean(-1, keepdim=True) + eps).rsqrt()
+    return normalized.to(x.dtype) * weight
+
+
 class RMSNorm(nn.Module):
     def __init__(self, size, eps):
         super().__init__()
         self.weight = nn.Parameter(torch.empty(size))
         self.eps = eps
+        self.tile_kernel = None
 
     def forward(self, x):
-        wide = x.float()
-        normalized = wide * (wide.square().mean(-1, keepdim=True) + self.eps).rsqrt()
-        return normalized.to(x.dtype) * self.weight
+        if self.tile_kernel is not None and x.shape == (1, 512, 3584):
+            return self.tile_kernel(x, self.weight, self.eps)
+        return eager_rms_norm(x, self.weight, self.eps)
 
 
 def rotate(x, cos, sin):
@@ -55,23 +67,36 @@ class Attention(nn.Module):
 
     def attend(self, q, keys, values, mask, causal):
         grouped = self.heads != self.kv_heads
-        if mask is not None and grouped:
-            # Masked grouped SDPA selects a different accumulation path from
-            # Transformers on CUDA. Expand the heads for this prefill chunk.
+        expand = grouped and mask is not None and not isinstance(mask, CausalBias)
+        if expand:
+            # Preserve the existing numerical path for a packed block-diagonal mask.
             repeats = self.heads // self.kv_heads
             keys = keys.repeat_interleave(repeats, dim=1)
             values = values.repeat_interleave(repeats, dim=1)
         return F.scaled_dot_product_attention(
             q, keys, values, attn_mask=mask,
-            is_causal=causal, enable_gqa=grouped and mask is None,
+            is_causal=causal, enable_gqa=grouped and not expand,
         )
 
-    def forward(self, x, cos, sin, spans, layer, packed_mask):
+    def forward(self, x, cos, sin, spans, layer, packed_mask, paged=None):
         count = x.shape[1]
         q = self.q_proj(x).view(1, count, self.heads, self.width).transpose(1, 2)
         k = self.k_proj(x).view(1, count, self.kv_heads, self.width).transpose(1, 2)
         v = self.v_proj(x).view(1, count, self.kv_heads, self.width).transpose(1, 2)
-        q, k = rotate(q, cos, sin), rotate(k, cos, sin)
+        fused = paged is not None and paged.shared and q.is_cuda
+        if not fused:
+            q, k = rotate(q, cos, sin), rotate(k, cos, sin)
+        if paged is not None:
+            packed_q = q[0].transpose(0, 1)
+            keys, values = paged.store(layer, packed_q, k[0].transpose(0, 1), v[0].transpose(0, 1),
+                                       rotary=(cos, sin) if fused else None)
+            if paged.single_pages is None:
+                out = paged.attend(packed_q, keys, values)
+            else:
+                span, = spans
+                out = self.attend(q, paged.single_kv(keys), paged.single_kv(values), span.mask,
+                                  span.cache.length == 0 and count > 1).transpose(1, 2)
+            return self.o_proj(out.reshape(1, count, -1))
         keys, values = [], []
         for span in spans:
             start = span.cache.length
@@ -110,8 +135,8 @@ class Block(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg["hidden_size"], cfg["rms_norm_eps"])
         self.mlp = MLP(cfg)
 
-    def forward(self, x, cos, sin, spans, layer, packed_mask):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, spans, layer, packed_mask)
+    def forward(self, x, cos, sin, spans, layer, packed_mask, paged=None):
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin, spans, layer, packed_mask, paged)
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
@@ -131,6 +156,7 @@ class Qwen2(nn.Module):
         self.max_context = cfg["max_position_embeddings"]
         self.kv_heads = cfg["num_key_value_heads"]
         self.width = cfg["hidden_size"] // cfg["num_attention_heads"]
+        self.paged = None
 
     @classmethod
     def load(cls, directory, device="cuda", dtype=torch.bfloat16):
@@ -154,8 +180,9 @@ class Qwen2(nn.Module):
         if cfg["tie_word_embeddings"]:
             weights["lm_head.weight"] = weights["model.embed_tokens.weight"]
         model.load_state_dict(weights, strict=True, assign=True)
-        frequencies = 1 / (cfg["rope_theta"] ** (torch.arange(0, model.width, 2, device=device,
-                                                              dtype=torch.float32) / model.width))
+        # Use the reference float32 inverse frequencies before rounding the position tables to BF16.
+        powers = torch.arange(0, model.width, 2, device="cpu", dtype=torch.float32) / model.width
+        frequencies = (1 / (cfg["rope_theta"] ** powers)).to(device)
         positions = torch.arange(model.max_context, device=device, dtype=torch.float32)
         angles = torch.outer(positions, frequencies)
         angles = torch.cat((angles, angles), dim=-1)
@@ -170,8 +197,25 @@ class Qwen2(nn.Module):
     def new_cache(self, capacity):
         if not 0 < capacity <= self.max_context:
             raise ValueError(f"KV capacity must be between 1 and {self.max_context}")
+        if self.paged is not None:
+            return self.paged.allocate(capacity)
         return KVCache(len(self.model.layers), self.kv_heads, capacity, self.width,
                        self.device, self.lm_head.weight.dtype)
+
+    def enable_paged(self, slots, max_context, *, shared_prefix_tokens=None):
+        from .paged import PagedKV
+        self.paged = PagedKV(self, slots, max_context, shared_prefix_tokens=shared_prefix_tokens)
+
+    def enable_rms512(self, enabled=True):
+        kernel = None
+        if enabled:
+            if self.device.type != "cuda" or self.lm_head.weight.dtype != torch.bfloat16:
+                raise ValueError("512-row RMSNorm requires a CUDA BF16 model")
+            from .rms512 import rms512
+            kernel = rms512
+        for layer in self.model.layers:
+            layer.input_layernorm.tile_kernel = kernel
+            layer.post_attention_layernorm.tile_kernel = kernel
 
     def forward(self, ids, cache):
         """Append one contiguous span; return next-token logits at its last position."""
@@ -184,6 +228,14 @@ class Qwen2(nn.Module):
             raise ValueError("expected one span per distinct active request")
         spans, positions = [], []
         offset = 0
+        # At decode concurrency eight and above, batch attention and KV writes across requests.
+        paged = self.paged
+        if paged is not None and not paged.shared:
+            width = len(items)
+            queries = sum(ids.numel() for ids, _ in items)
+            batched_decode = width >= 8 and queries == width
+            if width == 1 or (queries < 128 and not batched_decode):
+                paged = None
         for ids, cache in items:
             if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] == 0:
                 raise ValueError("expected token IDs shaped [1, nonempty sequence]")
@@ -192,13 +244,20 @@ class Qwen2(nn.Module):
             if end > cache.capacity:
                 raise ValueError("request exceeds its KV capacity")
             mask = None
-            if start and count > 1:
-                keys = torch.arange(end, device=ids.device)
-                mask = keys.unsqueeze(0) <= keys[start:].unsqueeze(1)
+            singleton = len(items) == 1 and paged is not None and paged.shared and ids.is_cuda
+            if (paged is None or singleton) and start and count > 1:
+                kv_bytes = 2 * end * self.lm_head.in_features * self.cos.element_size()
+                if ids.is_cuda and kv_bytes > MAX_MASKED_KV_BYTES:
+                    mask = causal_lower_right(count, end)
+                else:
+                    keys = torch.arange(end, device=ids.device)
+                    mask = keys.unsqueeze(0) <= keys[start:].unsqueeze(1)
             spans.append(Span(cache, slice(offset, offset + count), mask))
             positions.append(slice(start, end))
             offset += count
         packed_mask = None
+        if paged is not None:
+            paged.plan(spans)
         if len(items) == 1:
             ids = items[0][0]
             cos, sin = self.cos[positions[0]], self.sin[positions[0]]
@@ -211,7 +270,7 @@ class Qwen2(nn.Module):
             # mask but require a large context copy at every layer. Keep small
             # spans fused and let long-context decode use native grouped SDPA.
             expanded_kv_bytes = 2 * total_keys * self.lm_head.in_features * self.cos.element_size()
-            if offset * total_keys <= 256 * 1024 and expanded_kv_bytes <= 8 * 1024**2:
+            if paged is None and offset * total_keys <= 256 * 1024 and expanded_kv_bytes <= MAX_MASKED_KV_BYTES:
                 packed_mask = torch.zeros((offset, total_keys), dtype=torch.bool, device=ids.device)
                 column = 0
                 for span, pos in zip(spans, positions):
@@ -221,7 +280,7 @@ class Qwen2(nn.Module):
                     column += pos.stop
         x = self.model.embed_tokens(ids)
         for index, layer in enumerate(self.model.layers):
-            x = layer(x, cos, sin, spans, index, packed_mask)
+            x = layer(x, cos, sin, spans, index, packed_mask, paged)
         last = x[:, -1, :] if len(items) == 1 else x[0, [s.packed.stop - 1 for s in spans]]
         result = self.lm_head(self.model.norm(last))
         for span, pos in zip(spans, positions):

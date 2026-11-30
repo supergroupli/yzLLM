@@ -34,9 +34,14 @@ def free_port():
 def command(args, port):
     python = str(args.env / "bin/python")
     if args.engine == "yzllm":
+        backend = ["--paged-kv"] if getattr(args, "paged_kv", False) else []
+        if getattr(args, "shared_prefix_pages", False):
+            backend.append("--shared-prefix-pages")
+        if getattr(args, "mix_profile", None):
+            backend.extend(["--mix-profile", str(args.mix_profile.resolve())])
         return [python, "-m", "yzllm.serve", "--model", str(args.model), "--served-model-name", "yz-bench",
                 "--port", str(port), "--max-context", "8704", "--max-active", "16", "--token-budget", str(args.chunk),
-                "--prefix-cache-tokens", str(args.prefix_cache_tokens)]
+                "--prefix-cache-tokens", str(args.prefix_cache_tokens), *backend]
     common = ["--host", "127.0.0.1", "--port", str(port), "--served-model-name", "yz-bench",
               "--dtype", "bfloat16"]
     if args.engine == "vllm":
@@ -96,12 +101,19 @@ def main():
     parser.add_argument("--gpu", type=int, required=True)
     parser.add_argument("--chunk", type=int, default=2048)
     parser.add_argument("--prefix-cache-tokens", type=int, default=0, help="yzLLM reusable KV capacity")
+    parser.add_argument("--paged-kv", action="store_true", help="run yzLLM with paged vLLM FA2 for mixed prefill")
+    parser.add_argument("--shared-prefix-pages", action="store_true")
+    parser.add_argument("--mix-profile", type=Path)
     parser.add_argument("--ttft-ms", type=float, default=1000)
     parser.add_argument("--tpot-ms", type=float, default=50)
     parser.add_argument("--startup-timeout", type=float, default=1200)
     parser.add_argument("--queue-timings", action="store_true", help="collect engine-reported per-request queue times")
     parser.add_argument("--trial-prefix", default="", help="replay trials whose names start with this string")
     args = parser.parse_args()
+    if (args.paged_kv or args.shared_prefix_pages or args.mix_profile) and args.engine != "yzllm":
+        parser.error("yzLLM page and scheduling options apply only to --engine yzllm")
+    if args.mix_profile and not args.shared_prefix_pages:
+        parser.error("--mix-profile requires --shared-prefix-pages")
     info = gpu_info(args.gpu)
     signal.signal(signal.SIGTERM, interrupt_run)
     with open(f"/tmp/yzllm-{os.getuid()}-{info['uuid']}.lock", "a") as lock:
@@ -114,50 +126,58 @@ def main():
             info = gpu_info(args.gpu)
         if int(info["memory.used"]) > 256 or int(info["utilization.gpu"]) > 5:
             raise RuntimeError(f"GPU {args.gpu} is in use: {info}")
-        args.out.mkdir(parents=True, exist_ok=False)
-        port = free_port()
-        cmd = command(args, port)
-        if args.queue_timings:
-            cmd.append({"vllm": "--enable-per-request-metrics", "sglang": "--enable-request-time-stats-logging",
-                        "yzllm": "--queue-timings"}[args.engine])
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=info["uuid"], CONDA_PREFIX=str(args.env),
-                   PATH=f"{args.env}/bin:/usr/local/cuda/bin:{os.environ['PATH']}",
-                   HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", VLLM_NO_USAGE_STATS="1",
-                   OMP_NUM_THREADS="2", PYTHONUNBUFFERED="1")
-        packages = ["torch", "transformers", "flashinfer-python"]
-        if args.engine != "yzllm":
-            packages.insert(0, args.engine)
-        versions = subprocess.check_output([str(args.env / "bin/python"), "-c",
-            "import sys, importlib.metadata as m; print(sys.version); "
-            "print({p:m.version(p) for p in sys.argv[1:]})", *packages], text=True, env=env)
-        with args.trace.open("rb") as f:
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
-        metadata = dict(command=cmd, versions=versions, trace_sha256=digest, gpu_index=args.gpu,
-                        gpu=info, model=str(args.model.resolve()), ttft_limit_ms=args.ttft_ms,
-                        tpot_limit_ms=args.tpot_ms, trial_prefix=args.trial_prefix,
-                        queue_timings=args.queue_timings, completed=False)
-        metadata["code_sha256"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                                   for p in Path(__file__).parent.glob("*.py") if p.name != "verify.py"}
-        if args.engine == "yzllm":
-            metadata["engine_sha256"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                                         for p in Path("yzllm").glob("*.py")}
-        manifest = args.out / "manifest.json"
-        manifest.write_text(json.dumps(metadata, indent=2) + "\n")
-        with (args.out / "server.log").open("x") as log:
-            process = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log,
-                                       stderr=subprocess.STDOUT, start_new_session=True)
-            try:
-                ready(process, port, args.startup_timeout)
-                asyncio.run(replay(args.trace, port, "yz-bench", args.out, args.ttft_ms, args.tpot_ms,
-                                   args.trial_prefix, args.engine if args.queue_timings else None))
-                metadata["completed"] = True
-            except BaseException as exc:
-                metadata["error"] = repr(exc)
-                raise
-            finally:
-                stop_group(process)
-                metadata["gpu_after_stop"] = gpu_info(args.gpu)
-                manifest.write_text(json.dumps(metadata, indent=2) + "\n")
+        serve_and_replay(args, info, Path.cwd())
+
+
+def serve_and_replay(args, info, worktree):
+    """Launch under the caller's physical GPU lease and preserve the request-level evidence."""
+    args.out.mkdir(parents=True, exist_ok=False)
+    port = free_port()
+    cmd = command(args, port)
+    if args.queue_timings:
+        cmd.append({"vllm": "--enable-per-request-metrics", "sglang": "--enable-request-time-stats-logging",
+                    "yzllm": "--queue-timings"}[args.engine])
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=info["uuid"], CONDA_PREFIX=str(args.env),
+               PATH=f"{args.env}/bin:/usr/local/cuda/bin:{os.environ['PATH']}",
+               HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", VLLM_NO_USAGE_STATS="1",
+               OMP_NUM_THREADS="2", PYTHONUNBUFFERED="1")
+    packages = ["torch", "transformers", "flashinfer-python"]
+    if args.engine != "yzllm":
+        packages.insert(0, args.engine)
+    versions = subprocess.check_output([str(args.env / "bin/python"), "-c",
+        "import sys, importlib.metadata as m; print(sys.version); "
+        "print({p:m.version(p) for p in sys.argv[1:]})", *packages], text=True, env=env)
+    with args.trace.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    metadata = dict(command=cmd, versions=versions, trace_sha256=digest, gpu_index=args.gpu,
+                    gpu=info, model=str(args.model.resolve()), ttft_limit_ms=args.ttft_ms,
+                    tpot_limit_ms=args.tpot_ms, trial_prefix=args.trial_prefix,
+                    queue_timings=args.queue_timings, completed=False)
+    metadata["code_sha256"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                               for p in Path(__file__).parent.glob("*.py") if p.name != "verify.py"}
+    if args.engine == "yzllm":
+        metadata["engine_sha256"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                                     for p in (worktree / "yzllm").glob("*.py")}
+    metadata["commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
+    if getattr(args, "mix_profile", None):
+        metadata["profile_sha256"] = hashlib.sha256(args.mix_profile.read_bytes()).hexdigest()
+    manifest = args.out / "manifest.json"
+    manifest.write_text(json.dumps(metadata, indent=2) + "\n")
+    with (args.out / "server.log").open("x") as log:
+        process = subprocess.Popen(cmd, cwd=worktree, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            ready(process, port, args.startup_timeout)
+            asyncio.run(replay(args.trace, port, "yz-bench", args.out, args.ttft_ms, args.tpot_ms,
+                               args.trial_prefix, args.engine if args.queue_timings else None))
+            metadata["completed"] = True
+        except BaseException as exc:
+            metadata["error"] = repr(exc)
+            raise
+        finally:
+            stop_group(process)
+            metadata["gpu_after_stop"] = gpu_info(args.gpu)
+            manifest.write_text(json.dumps(metadata, indent=2) + "\n")
 
 
 if __name__ == "__main__":

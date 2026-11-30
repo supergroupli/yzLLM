@@ -10,6 +10,7 @@ from .model import Qwen2
 class Engine:
     def __init__(self, directory, device="cuda", dtype=torch.bfloat16):
         directory = Path(directory)
+        self.directory = directory.resolve()
         self.tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
         self.model = Qwen2.load(directory, device, dtype)
         config = directory / "generation_config.json"

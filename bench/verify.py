@@ -29,7 +29,7 @@ def reference_steps(reference, prompt, chunk, steps, device, teacher=None):
 
 
 @torch.inference_mode()
-def verify(path, device, dtype, steps):
+def verify(path, device, dtype, steps, long_prefill=False):
     torch.set_float32_matmul_precision("highest")
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
     prompts = {
@@ -39,13 +39,18 @@ def verify(path, device, dtype, steps):
             add_generation_prompt=True, return_dict=False),
         "longer": tokenizer.encode("A short example of key value caching. " * 23, add_special_tokens=False),
     }
+    if long_prefill:
+        rng = torch.Generator().manual_seed(243)
+        prompts["continued"] = torch.randint(1000, 20000, (6144 + 512,), generator=rng).tolist()
     reference = AutoModelForCausalLM.from_pretrained(
         path, local_files_only=True, dtype=dtype, attn_implementation="sdpa").to(device).eval()
     expected = {}
     for name, prompt in prompts.items():
         whole = reference_steps(reference, prompt, len(prompt), steps, device)
-        chunk = 3 if name == "raw" else 17
-        expected[name] = {len(prompt): whole, chunk: reference_steps(reference, prompt, chunk, steps, device, whole)}
+        chunks = (512, 2048) if name == "continued" else (3 if name == "raw" else 17,)
+        expected[name] = {len(prompt): whole}
+        for chunk in chunks:
+            expected[name][chunk] = reference_steps(reference, prompt, chunk, steps, device, whole)
     del reference
     gc.collect()
     if torch.device(device).type == "cuda":
@@ -97,11 +102,12 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--dtype", choices=["float32", "bfloat16"], required=True)
     parser.add_argument("--steps", type=int, default=8)
+    parser.add_argument("--long-prefill", action="store_true", help="also check resumed 512- and 2048-token chunks")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.steps < 1:
         parser.error("steps must be positive")
-    report = verify(args.model, args.device, getattr(torch, args.dtype), args.steps)
+    report = verify(args.model, args.device, getattr(torch, args.dtype), args.steps, args.long_prefill)
     with args.out.open("x") as out:
         json.dump(report, out, indent=2)
         out.write("\n")

@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import logging
@@ -28,18 +29,32 @@ class Job:
 
 class Service:
     def __init__(self, engine, name, max_context, max_active, token_budget, prefix_cache_tokens=0, *,
-                 queue_timings=False):
+                 queue_timings=False, max_long_prefills=None, paged_kv=False, shared_prefix_pages=False,
+                 mix_profile=None, mix_step_ms=50, mix_first_ms=1000, protect_reused_prefixes=False):
         self.engine = engine
         self.name = name
         self.queue_timings = queue_timings
         self.max_context = min(engine.model.max_context, max_context)
-        self.scheduler = Scheduler(engine, max_active, token_budget, self.max_context * max_active, prefix_cache_tokens)
+        if shared_prefix_pages or paged_kv:
+            engine.model.enable_paged(max_active, self.max_context,
+                                      shared_prefix_tokens=prefix_cache_tokens if shared_prefix_pages else None)
+        policy = None
+        if mix_profile is not None:
+            from .mix import MeasuredMix, profile_signature
+            if not shared_prefix_pages:
+                raise ValueError("the measured mixed-batch profile requires shared prefix pages")
+            policy = MeasuredMix.load(mix_profile, profile_signature(engine.directory,engine.model),
+                                      step_ms=mix_step_ms, first_ms=mix_first_ms)
+        self.scheduler = Scheduler(engine, max_active, token_budget, self.max_context * max_active,
+                                   prefix_cache_tokens, max_long_prefills=max_long_prefills, mix_policy=policy,
+                                   protect_reused_prefixes=protect_reused_prefixes)
         self.pending = deque()
         self.jobs = {}
         self.wake = asyncio.Event()
 
     async def lifecycle(self, app):
-        task = asyncio.create_task(self.run())
+        worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yzllm-model")
+        task = asyncio.create_task(self.run(worker))
         try:
             yield
         finally:
@@ -48,8 +63,11 @@ class Service:
                 await task
             except asyncio.CancelledError:
                 pass
+            finally:
+                await asyncio.to_thread(worker.shutdown)
 
-    async def run(self):
+    async def run(self, worker):
+        loop = asyncio.get_running_loop()
         while True:
             if not self.pending and not self.scheduler:
                 self.wake.clear()
@@ -68,7 +86,7 @@ class Service:
             try:
                 # Request handling stays live while a GPU step runs. Only this
                 # coroutine changes scheduler membership, at step boundaries.
-                events = await asyncio.to_thread(self.scheduler.step)
+                events = await loop.run_in_executor(worker, self.scheduler.step)
             except Exception as exc:
                 logging.exception("model step failed")
                 for rid, job in self.jobs.items():
@@ -129,7 +147,7 @@ class Service:
         decoder = DecodeStream(skip_special_tokens=True)
         output = []
         emitted_chars = 0
-        if self.queue_timings:
+        if self.queue_timings or self.scheduler.mix_policy is not None:
             job.enqueued_at = time.perf_counter()
         self.pending.append(job)
         self.wake.set()
@@ -158,7 +176,7 @@ class Service:
                     break
             usage = dict(prompt_tokens=len(job.ids), completion_tokens=len(output),
                          total_tokens=len(job.ids) + len(output), prompt_tokens_details={"cached_tokens": event.cached_tokens})
-            timing = {} if event.queue_ms is None else {"metrics": {"queue_time_ms": event.queue_ms}}
+            timing = {"metrics": {"queue_time_ms": event.queue_ms}} if self.queue_timings else {}
             if stream is None:
                 text = self.engine.tokenizer.decode(output, skip_special_tokens=True)
                 return web.json_response(dict(base, choices=[dict(index=0, text=text, finish_reason=reason)], usage=usage, **timing))
@@ -187,9 +205,26 @@ if __name__ == "__main__":
     parser.add_argument("--max-context", type=int, default=8704)
     parser.add_argument("--max-active", type=int, default=16)
     parser.add_argument("--token-budget", type=int, default=2048)
-    parser.add_argument("--prefix-cache-tokens", type=int, default=0, help="capacity for reusable 128-token prompt blocks")
+    parser.add_argument("--prefix-cache-tokens", type=int, default=0, help="capacity for complete reusable prompt blocks")
+    parser.add_argument("--protect-reused-prefixes", action="store_true",
+                        help="protect reused prefix pages in up to one quarter of the prefix cache")
     parser.add_argument("--queue-timings", action="store_true", help="include enqueue-to-admission time with usage")
+    parser.add_argument("--max-long-prefills", type=int,
+                        help="limit simultaneous prefills that start with more than one step of uncached input")
+    parser.add_argument("--paged-kv", action="store_true", help="batch mixed prefills with paged BF16 KV")
+    parser.add_argument("--rms512", action="store_true", help="use fused RMSNorm on 512 by 3584 BF16 prefill tiles")
+    parser.add_argument("--shared-prefix-pages", action="store_true", help="share complete 256-token KV pages by reference")
+    parser.add_argument("--mix-profile", help="timings generated by bench.calibrate_mix for this model and GPU")
+    parser.add_argument("--mix-step-ms", type=float, default=50)
+    parser.add_argument("--mix-first-ms", type=float, default=1000)
     args = parser.parse_args()
-    service = Service(Engine(args.model), args.served_model_name, args.max_context, args.max_active,
-                      args.token_budget, args.prefix_cache_tokens, queue_timings=args.queue_timings)
+    engine = Engine(args.model)
+    if args.rms512:
+        engine.model.enable_rms512()
+    service = Service(engine, args.served_model_name, args.max_context, args.max_active,
+                      args.token_budget, args.prefix_cache_tokens, queue_timings=args.queue_timings,
+                      max_long_prefills=args.max_long_prefills, paged_kv=args.paged_kv,
+                      shared_prefix_pages=args.shared_prefix_pages, mix_profile=args.mix_profile,
+                      mix_step_ms=args.mix_step_ms, mix_first_ms=args.mix_first_ms,
+                      protect_reused_prefixes=args.protect_reused_prefixes)
     web.run_app(make_app(service), host="127.0.0.1", port=args.port, handler_cancellation=True)

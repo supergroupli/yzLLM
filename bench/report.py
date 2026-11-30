@@ -52,7 +52,11 @@ def build(root, trace, configs):
             raise ValueError(f"{name}: missing samples")
         for group, rows in groups.items():
             elapsed = sum(t["elapsed_s"] for k, t in trials.items() if k.rsplit("-r", 1)[0] == group)
-            good = sum(r["ttft_ms"] <= setup[2] and r["tpot_ms"] <= setup[3] for r in rows)
+            passed = [r for r in rows if r["ttft_ms"] <= setup[2] and r["tpot_ms"] <= setup[3]]
+            good = len(passed)
+            by_kind = {kind: {"requests": sum(r["kind"] == kind for r in rows),
+                              "good": sum(r["kind"] == kind for r in passed)}
+                       for kind in ("cold", "followup")}
             hits = [r["cached_tokens"] for r in rows]
             if ("--enable-cache-report" in manifest["command"] and
                     "'sglang': '0.5.17'" in manifest["versions"]):
@@ -62,7 +66,7 @@ def build(root, trace, configs):
             if None not in hits:
                 uncached_rate = (sum(r["prompt_tokens"] for r in rows) - sum(hits)) / elapsed
             table.append(dict(config=name, workload=group, n=len(rows), rps=len(rows) / elapsed,
-                              goodput=good / elapsed, good=good, uncached_tok_s=uncached_rate,
+                              goodput=good / elapsed, good=good, by_kind=by_kind, uncached_tok_s=uncached_rate,
                               cold_ttft=p95([r["ttft_ms"] for r in rows if r["kind"] == "cold"]),
                               followup_ttft=p95([r["ttft_ms"] for r in rows if r["kind"] == "followup"]),
                               cold_queue=p95([r["queue_ms"] for r in rows if r["kind"] == "cold" and r.get("queue_ms") is not None]),

@@ -49,6 +49,10 @@ Run `python -m bench.check_cpu` from the checkout. With a local model, `python -
 
 See the [contribution guide](CONTRIBUTING.md) for CPU checks and the evidence to include with a performance change.
 
+## Reproducing a mixed-load benchmark
+
+The [benchmark protocol](bench/holdout.md) includes a standard-library workload generator, input hashes, server flags and scoring commands. Evaluate cold requests separately from cached follow-ups when changing the scheduler.
+
 ## Earlier serving measurements
 
 The initial Qwen2.5-7B BF16 experiment used an RTX 5090, a 4 requests/s arrival rate and 32 output tokens per request. With a 2,048-token batch budget the early implementation served 3.57 requests/s and met both latency targets for 4 of 96 requests. vLLM and SGLang met the targets for 96 of 96. These figures describe the original implementation and workload. The [initial experiment notes](https://github.com/supergroupli/yzLLM/blob/6798210eba6f3a0eecdb876e20939d6d576ac1df/README.md) document the original setup.

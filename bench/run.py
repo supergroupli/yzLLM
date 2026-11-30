@@ -39,6 +39,10 @@ def command(args, port):
             backend.append("--shared-prefix-pages")
         if getattr(args, "mix_profile", None):
             backend.extend(["--mix-profile", str(args.mix_profile.resolve())])
+        if getattr(args, "rms512", False):
+            backend.append("--rms512")
+        if getattr(args, "protect_reused_prefixes", False):
+            backend.append("--protect-reused-prefixes")
         return [python, "-m", "yzllm.serve", "--model", str(args.model), "--served-model-name", "yz-bench",
                 "--port", str(port), "--max-context", "8704", "--max-active", "16", "--token-budget", str(args.chunk),
                 "--prefix-cache-tokens", str(args.prefix_cache_tokens), *backend]
@@ -51,7 +55,8 @@ def command(args, port):
                 "--enable-chunked-prefill", "--max-num-batched-tokens", str(args.chunk),
                 "--enable-prompt-tokens-details"]
     return [python, "-m", "sglang.launch_server", "--model-path", str(args.model), *common,
-            "--context-length", "8704", "--max-running-requests", "16", "--mem-fraction-static", "0.85",
+            "--context-length", "8704", "--max-running-requests", "16",
+            "--mem-fraction-static", str(getattr(args, "sglang_mem_fraction", None) or 0.85),
             "--chunked-prefill-size", str(args.chunk), "--stream-interval", "1",
             "--enable-cache-report", "--enable-metrics"]
 
@@ -107,11 +112,16 @@ def main():
     parser.add_argument("--ttft-ms", type=float, default=1000)
     parser.add_argument("--tpot-ms", type=float, default=50)
     parser.add_argument("--startup-timeout", type=float, default=1200)
+    parser.add_argument("--rms512", action="store_true", help="enable yzLLM's 512-row BF16 RMSNorm kernel")
+    parser.add_argument("--protect-reused-prefixes", action="store_true", help="reserve cache space for reused prefix pages")
+    parser.add_argument("--sglang-mem-fraction", type=float, help="SGLang static memory fraction (default 0.85)")
     parser.add_argument("--queue-timings", action="store_true", help="collect engine-reported per-request queue times")
     parser.add_argument("--trial-prefix", default="", help="replay trials whose names start with this string")
     args = parser.parse_args()
-    if (args.paged_kv or args.shared_prefix_pages or args.mix_profile) and args.engine != "yzllm":
+    if (args.paged_kv or args.shared_prefix_pages or args.mix_profile or args.rms512 or args.protect_reused_prefixes) and args.engine != "yzllm":
         parser.error("yzLLM page and scheduling options apply only to --engine yzllm")
+    if args.sglang_mem_fraction is not None and (args.engine != "sglang" or not 0 < args.sglang_mem_fraction < 1):
+        parser.error("--sglang-mem-fraction requires --engine sglang and a fraction between 0 and 1")
     if args.mix_profile and not args.shared_prefix_pages:
         parser.error("--mix-profile requires --shared-prefix-pages")
     info = gpu_info(args.gpu)
